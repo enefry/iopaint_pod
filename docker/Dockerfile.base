@@ -1,0 +1,31 @@
+FROM python:3.10-slim
+
+ENV PORT=8080
+ENV PYTHONDONTWRITEBYTECODE=1
+ENV PYTHONUNBUFFERED=1
+
+# Install system dependencies
+# libgl1, libglib2.0-0 etc are needed for OpenCV
+RUN apt-get update && apt-get install -y \
+    libgl1 \
+    libglib2.0-0 \
+    libsm6 \
+    libxext6 \
+    libxrender1 \
+    libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install python dependencies
+# iopaint: Main inpainting library
+# fastapi, uvicorn, python-multipart: API server
+RUN pip install --no-cache-dir --upgrade pip && \
+    pip install --no-cache-dir iopaint fastapi uvicorn python-multipart
+
+# Replace opencv-python with opencv-python-headless
+# iopaint installs standard opencv-python by default, which we must remove to avoid server issues.
+# We uninstall it explicitly, then install headless to ensure the 'cv2' module exists and is the headless version.
+RUN pip uninstall -y opencv-python && \
+    pip install --no-cache-dir opencv-python-headless
+
+# Pre-download IOPaint LaMa model to bake it into the image
+RUN iopaint download --model lama
