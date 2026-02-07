@@ -20,7 +20,7 @@ RUN apt-get update && apt-get install -y \
 
 # Install python dependencies
 RUN pip install --no-cache-dir --upgrade pip && \
-    pip install --no-cache-dir iopaint fastapi uvicorn python-multipart
+    pip install --no-cache-dir iopaint fastapi uvicorn python-multipart transformers accelerate qwen-vl-utils bitsandbytes
 
 # Fix opencv-python issue
 RUN pip uninstall -y opencv-python && \

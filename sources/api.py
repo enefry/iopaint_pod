@@ -2,12 +2,19 @@ import cv2
 import numpy as np
 import uvicorn
 import os
-from fastapi import FastAPI, UploadFile, File, HTTPException, Request
+from fastapi import FastAPI, UploadFile, File, HTTPException, Request, Form
 from fastapi.responses import Response, JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 from iopaint.model_manager import ModelManager
 from iopaint.schema import InpaintRequest
 import sys
+import torch
+from transformers import (
+    Qwen2_5_VL_ForConditionalGeneration,
+    AutoTokenizer,
+    AutoProcessor,
+)
+from qwen_vl_utils import process_vision_info
 
 api_key = os.environ.get("api_key")
 
@@ -58,6 +65,8 @@ app.add_middleware(APIKeyAuthMiddleware)
 VERSION = "1.1.4 (No Conv Again - Clean)"
 model_manager = None
 lama_model = None
+vlm_model = None
+vlm_processor = None
 
 
 def get_model():
@@ -70,6 +79,53 @@ def get_model():
         model_manager = ModelManager(name="lama", device=device)
         lama_model = model_manager
     return lama_model
+
+
+def get_vlm():
+    """Lazy load Qwen2.5-VL-7B-Instruct model"""
+    global vlm_model, vlm_processor
+    if vlm_model is None:
+        print(f"Loading Qwen2.5-VL-7B-Instruct...")
+        try:
+            # Use GPU if available
+            use_gpu = os.environ.get("USE_GPU") == "true"
+            device_map = "cuda" if use_gpu else "cpu"
+
+            # Model ID
+            # Use 3B-Instruct for lighter deployment if needed: "Qwen/Qwen2.5-VL-3B-Instruct"
+            model_id = "Qwen/Qwen2.5-VL-7B-Instruct"
+
+            print(f"Loading model {model_id} to {device_map}...")
+
+            # Load Processor
+            vlm_processor = AutoProcessor.from_pretrained(
+                model_id, trust_remote_code=True
+            )
+
+            # Load Model
+            # We use float16 if on GPU for memory saving, else float32
+            torch_dtype = torch.float16 if use_gpu else torch.float32
+
+            quantization_config = None
+            if use_gpu:
+                from transformers import BitsAndBytesConfig
+
+                quantization_config = BitsAndBytesConfig(load_in_4bit=True)
+
+            vlm_model = Qwen2_5_VL_ForConditionalGeneration.from_pretrained(
+                model_id,
+                torch_dtype=torch_dtype,
+                device_map="auto" if use_gpu else None,
+                quantization_config=quantization_config,
+                attn_implementation="flash_attention_2" if use_gpu else "eager",
+                trust_remote_code=True,
+            )
+            vlm_model.eval()
+            print("Qwen2.5-VL-7B-Instruct loaded successfully.")
+        except Exception as e:
+            print(f"Failed to load VLM model: {e}")
+            raise e
+    return vlm_model, vlm_processor
 
 
 @app.on_event("startup")
@@ -136,6 +192,74 @@ async def inpaint(image: UploadFile = File(...), mask: UploadFile = File(...)):
         # Return Result
         _, encoded_img = cv2.imencode(".jpg", res_img)
         return Response(content=encoded_img.tobytes(), media_type="image/jpeg")
+
+    except Exception as e:
+        import traceback
+
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/vlm")
+async def vlm_chat(image: UploadFile = File(...), text: str = Form(...)):
+    """
+    Qwen2.5-VL Interface
+    """
+    from PIL import Image
+    import io
+
+    try:
+        # Read image
+        image_content = await image.read()
+        pil_image = Image.open(io.BytesIO(image_content)).convert("RGB")
+
+        # Load model
+        model, processor = get_vlm()
+
+        # Prepare messages
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image", "image": pil_image},
+                    {"type": "text", "text": text},
+                ],
+            }
+        ]
+
+        # Preparation for inference
+        text_input = processor.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True
+        )
+        image_inputs, video_inputs = process_vision_info(messages)
+
+        inputs = processor(
+            text=[text_input],
+            images=image_inputs,
+            videos=video_inputs,
+            padding=True,
+            return_tensors="pt",
+        )
+
+        # Move inputs to device
+        inputs = inputs.to(model.device)
+
+        # Inference
+        print("Running VLM inference...")
+        generated_ids = model.generate(**inputs, max_new_tokens=512)
+
+        # Decode output
+        generated_ids_trimmed = [
+            out_ids[len(in_ids) :]
+            for in_ids, out_ids in zip(inputs.input_ids, generated_ids)
+        ]
+        output_text = processor.batch_decode(
+            generated_ids_trimmed,
+            skip_special_tokens=True,
+            clean_up_tokenization_spaces=False,
+        )[0]
+
+        return JSONResponse(content={"response": output_text})
 
     except Exception as e:
         import traceback
