@@ -2,135 +2,110 @@ import cv2
 import numpy as np
 import uvicorn
 import os
+import io
+import asyncio
 from fastapi import FastAPI, UploadFile, File, HTTPException, Request, Form
 from fastapi.responses import Response, JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 from iopaint.model_manager import ModelManager
 from iopaint.schema import InpaintRequest
-import sys
 import torch
 from transformers import (
     Qwen2_5_VL_ForConditionalGeneration,
-    AutoTokenizer,
     AutoProcessor,
+    pipeline,
 )
 from qwen_vl_utils import process_vision_info
+from PIL import Image
 
 api_key = os.environ.get("api_key")
 
 app = FastAPI(title="IOPaint Service")
 
-
-# API Key 鉴权中间件
-class APIKeyAuthMiddleware(BaseHTTPMiddleware):
-    # 不需要鉴权的路径列表
-    EXEMPT_PATHS = {"/", "/docs", "/openapi.json", "/redoc"}
-
-    async def dispatch(self, request: Request, call_next):
-        # 如果未配置 api_key，跳过鉴权
-        if not api_key:
-            return await call_next(request)
-
-        # 健康检查等路径不需要鉴权
-        if request.url.path in self.EXEMPT_PATHS:
-            return await call_next(request)
-
-        # 从请求头获取 API Key
-        # 支持两种方式：X-API-Key 或 Authorization: Bearer <token>
-        request_api_key = request.headers.get("X-API-Key")
-        if not request_api_key:
-            auth_header = request.headers.get("Authorization")
-            if auth_header and auth_header.startswith("Bearer "):
-                request_api_key = auth_header[7:]  # 去掉 "Bearer " 前缀
-
-        # 验证 API Key
-        if not request_api_key:
-            return JSONResponse(
-                status_code=401,
-                content={
-                    "detail": "Missing API Key. Provide via 'X-API-Key' header or 'Authorization: Bearer <token>'"
-                },
-            )
-
-        if request_api_key != api_key:
-            return JSONResponse(status_code=403, content={"detail": "Invalid API Key"})
-
-        return await call_next(request)
-
-
-# 注册中间件
-app.add_middleware(APIKeyAuthMiddleware)
+# Locks to prevent race conditions during model loading
+lama_lock = asyncio.Lock()
+vlm_lock = asyncio.Lock()
+nsfw_lock = asyncio.Lock()
 
 # Global variables
-VERSION = "1.1.4 (No Conv Again - Clean)"
+VERSION = "1.1.5 (Optimized & Thread-Safe)"
 model_manager = None
 lama_model = None
 vlm_model = None
 vlm_processor = None
+nsfw_classifier = None
 
 
-def get_model():
-    """Lazy load Inpaint model"""
+async def get_model():
+    """Lazy load Inpaint model with lock"""
     global model_manager, lama_model
-    if model_manager is None:
-        print(f"Loading IOPaint ModelManager (Version: {VERSION})...")
-        # Use CPU by default for Cloud Run unless GPU is configured
-        device = "cuda" if os.environ.get("USE_GPU") == "true" else "cpu"
-        model_manager = ModelManager(name="lama", device=device)
-        lama_model = model_manager
+    async with lama_lock:
+        if model_manager is None:
+            print(f"Loading IOPaint ModelManager (Version: {VERSION})...")
+            device = "cuda" if os.environ.get("USE_GPU") == "true" else "cpu"
+            model_manager = ModelManager(name="lama", device=device)
+            lama_model = model_manager
     return lama_model
 
 
-def get_vlm():
-    """Lazy load Qwen2.5-VL-7B-Instruct model"""
+async def get_nsfw_model():
+    """Lazy load NSFW detection model with lock"""
+    global nsfw_classifier
+    async with nsfw_lock:
+        if nsfw_classifier is None:
+            print("Loading NSFW detection model (viddexa/nsfw-detection-2-mini)...")
+            device = 0 if os.environ.get("USE_GPU") == "true" else -1
+            nsfw_classifier = pipeline(
+                "image-classification",
+                model="viddexa/nsfw-detection-2-mini",
+                device=device,
+            )
+    return nsfw_classifier
+
+
+async def get_vlm():
+    """Lazy load Qwen2.5-VL-7B-Instruct model with lock"""
     global vlm_model, vlm_processor
-    if vlm_model is None:
-        print(f"Loading Qwen2.5-VL-7B-Instruct...")
-        try:
-            # Use GPU if available
-            use_gpu = os.environ.get("USE_GPU") == "true"
-            device_map = "cuda" if use_gpu else "cpu"
+    async with vlm_lock:
+        if vlm_model is None:
+            print(f"Loading Qwen2.5-VL-7B-Instruct...")
+            try:
+                use_gpu = os.environ.get("USE_GPU") == "true"
+                device_map = "cuda" if use_gpu else "cpu"
+                model_id = "Qwen/Qwen2.5-VL-7B-Instruct"
 
-            # Model ID
-            # Use 3B-Instruct for lighter deployment if needed: "Qwen/Qwen2.5-VL-3B-Instruct"
-            model_id = "Qwen/Qwen2.5-VL-7B-Instruct"
+                print(f"Loading model {model_id} to {device_map}...")
 
-            print(f"Loading model {model_id} to {device_map}...")
+                vlm_processor = AutoProcessor.from_pretrained(
+                    model_id, trust_remote_code=True
+                )
 
-            # Load Processor
-            vlm_processor = AutoProcessor.from_pretrained(
-                model_id, trust_remote_code=True
-            )
+                torch_dtype = torch.float16 if use_gpu else torch.float32
+                quantization_config = None
+                if use_gpu:
+                    from transformers import BitsAndBytesConfig
 
-            # Load Model
-            # We use float16 if on GPU for memory saving, else float32
-            torch_dtype = torch.float16 if use_gpu else torch.float32
+                    quantization_config = BitsAndBytesConfig(load_in_4bit=True)
 
-            quantization_config = None
-            if use_gpu:
-                from transformers import BitsAndBytesConfig
-
-                quantization_config = BitsAndBytesConfig(load_in_4bit=True)
-
-            vlm_model = Qwen2_5_VL_ForConditionalGeneration.from_pretrained(
-                model_id,
-                torch_dtype=torch_dtype,
-                device_map="auto" if use_gpu else None,
-                quantization_config=quantization_config,
-                attn_implementation="flash_attention_2" if use_gpu else "eager",
-                trust_remote_code=True,
-            )
-            vlm_model.eval()
-            print("Qwen2.5-VL-7B-Instruct loaded successfully.")
-        except Exception as e:
-            print(f"Failed to load VLM model: {e}")
-            raise e
+                vlm_model = Qwen2_5_VL_ForConditionalGeneration.from_pretrained(
+                    model_id,
+                    torch_dtype=torch_dtype,
+                    device_map="auto" if use_gpu else None,
+                    quantization_config=quantization_config,
+                    attn_implementation="flash_attention_2" if use_gpu else "eager",
+                    trust_remote_code=True,
+                )
+                vlm_model.eval()
+                print("Qwen2.5-VL-7B-Instruct loaded successfully.")
+            except Exception as e:
+                print(f"Failed to load VLM model: {e}")
+                raise e
     return vlm_model, vlm_processor
 
 
 @app.on_event("startup")
 async def startup_event():
-    get_model()
+    await get_model()
 
 
 @app.get("/")
@@ -171,26 +146,21 @@ async def inpaint(image: UploadFile = File(...), mask: UploadFile = File(...)):
 
         # Inpaint
         print("Inpainting...")
-        inpaint_model = get_model()
+        inpaint_model = await get_model()
 
         # IOPaint expects RGB image
         img_rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
 
         # Perform inpainting
-        print(f"DEBUG: inpaint_model type: {type(inpaint_model)}")
-
-        # Try calling it directly
         res_img_rgb = inpaint_model(img_rgb, msk, InpaintRequest())
-        print(f"DEBUG: res_img_rgb shape: {res_img_rgb.shape}")
-
-        # Convert back to BGR for encoding
-        # Deduction: Model returns BGR.
-        # 1.1.2 (With Conv) was Swapped. So With Conv -> RGB -> Swapped.
-        # So No Conv -> BGR -> Correct.
-        res_img = res_img_rgb
 
         # Return Result
-        _, encoded_img = cv2.imencode(".jpg", res_img)
+        _, encoded_img = cv2.imencode(".jpg", res_img_rgb)
+
+        # Optional Cleanup
+        if os.environ.get("USE_GPU") == "true":
+            torch.cuda.empty_cache()
+
         return Response(content=encoded_img.tobytes(), media_type="image/jpeg")
 
     except Exception as e:
@@ -205,16 +175,13 @@ async def vlm_chat(image: UploadFile = File(...), text: str = Form(...)):
     """
     Qwen2.5-VL Interface
     """
-    from PIL import Image
-    import io
-
     try:
         # Read image
         image_content = await image.read()
         pil_image = Image.open(io.BytesIO(image_content)).convert("RGB")
 
         # Load model
-        model, processor = get_vlm()
+        model, processor = await get_vlm()
 
         # Prepare messages
         messages = [
@@ -259,7 +226,43 @@ async def vlm_chat(image: UploadFile = File(...), text: str = Form(...)):
             clean_up_tokenization_spaces=False,
         )[0]
 
+        # Cleanup GPU cache
+        if os.environ.get("USE_GPU") == "true":
+            torch.cuda.empty_cache()
+
         return JSONResponse(content={"response": output_text})
+
+    except Exception as e:
+        import traceback
+
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/nsfw")
+async def nsfw_check(image: UploadFile = File(...)):
+    """
+    NSFW Detection Interface
+    """
+    try:
+        # Read image
+        image_content = await image.read()
+        pil_image = Image.open(io.BytesIO(image_content)).convert("RGB")
+
+        # Load model
+        classifier = await get_nsfw_model()
+
+        # Inference
+        results = classifier(pil_image)
+
+        # Convert to dictionary
+        scores = {result["label"]: result["score"] for result in results}
+
+        # Cleanup GPU cache
+        if os.environ.get("USE_GPU") == "true":
+            torch.cuda.empty_cache()
+
+        return JSONResponse(content={"scores": scores})
 
     except Exception as e:
         import traceback

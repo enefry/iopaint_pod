@@ -1,0 +1,17 @@
+[project]
+name = "iopaint-pod"
+version = "0.1.0"
+description = "IOPaint Service with VLM and NSFW detection"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "iopaint",
+    "fastapi",
+    "uvicorn",
+    "python-multipart",
+    "transformers",
+    "accelerate",
+    "qwen-vl-utils",
+    "bitsandbytes",
+    "opencv-python-headless",
+]
